@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -51,6 +52,50 @@ func staticDir() string {
 
 var tickCounter atomic.Int64
 
+// Per-fixture counters used by the trigger/request specs.
+var triggerCounts sync.Map // id -> *atomic.Int64
+
+func nextTriggerCount(id string) int64 {
+	v, _ := triggerCounts.LoadOrStore(id, new(atomic.Int64))
+	return v.(*atomic.Int64).Add(1)
+}
+
+type seqState struct {
+	count  int64
+	inFlgt int64
+	max    int64
+}
+
+var (
+	seqMu     sync.Mutex
+	seqStates = map[string]*seqState{}
+)
+
+func nextSeq(key string) (count, max int64) {
+	seqMu.Lock()
+	defer seqMu.Unlock()
+	s := seqStates[key]
+	if s == nil {
+		s = &seqState{}
+		seqStates[key] = s
+	}
+	s.count++
+	s.inFlgt++
+	if s.inFlgt > s.max {
+		s.max = s.inFlgt
+	}
+	count, max = s.count, s.max
+	return
+}
+
+func finishSeq(key string) {
+	seqMu.Lock()
+	defer seqMu.Unlock()
+	if s := seqStates[key]; s != nil && s.inFlgt > 0 {
+		s.inFlgt--
+	}
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -59,6 +104,12 @@ func main() {
 	root := staticDir()
 
 	mux := http.NewServeMux()
+
+	// Browsers request /favicon.ico unprompted; answering it keeps the console
+	// clean so the specs that assert zero console errors see only htmx output.
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	// ── static files with explicit content types ──
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +167,123 @@ func main() {
 			// client aborted (htmx:abort → xhr.abort) — nothing to write
 			return
 		}
+	})
+
+	mux.HandleFunc("/trigger-count", func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		if id == "" {
+			id = "default"
+		}
+		writeHTML(w, fmt.Sprintf(`<span data-testid="trigger-count-payload">count-%d</span>`, nextTriggerCount(id)))
+	})
+
+	mux.HandleFunc("/trigger-reset", func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		if id != "" {
+			triggerCounts.Store(id, new(atomic.Int64))
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("/race", func(w http.ResponseWriter, r *http.Request) {
+		which := r.URL.Query().Get("which")
+		delay := 50 * time.Millisecond
+		if which == "slow" {
+			delay = 500 * time.Millisecond
+		}
+		select {
+		case <-time.After(delay):
+			writeHTML(w, `<span data-testid="race-payload">race-`+which+`</span>`)
+		case <-r.Context().Done():
+			return
+		}
+	})
+
+	mux.HandleFunc("/seq", func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Query().Get("key")
+		count, max := nextSeq(key)
+		select {
+		case <-time.After(150 * time.Millisecond):
+			finishSeq(key)
+			writeHTML(w, fmt.Sprintf(`<span data-testid="seq-payload">count=%d max=%d</span>`, count, max))
+		case <-r.Context().Done():
+			finishSeq(key)
+			return
+		}
+	})
+
+	// hx-partial fixtures: normal content plus two partials with distinct
+	// targets; a partial-only response; and a partial that suppresses the
+	// response title.
+	mux.HandleFunc("/partial-mixed", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<span data-testid="partial-main">main-ok</span>`+
+			`<hx-partial hx-target="#partial-a" hx-swap="innerHTML">`+
+			`<span data-testid="partial-a-payload">a-ok</span></hx-partial>`+
+			`<hx-partial id="partial-b" hx-swap="beforeend">`+
+			`<span data-testid="partial-b-payload">b-ok</span></hx-partial>`)
+	})
+
+	mux.HandleFunc("/partial-only", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<hx-partial hx-target="#partial-only-a" hx-swap="innerHTML">`+
+			`<span data-testid="partial-only-payload">only-a-ok</span></hx-partial>`)
+	})
+
+	mux.HandleFunc("/partial-title", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<title>Changed By Partial</title>`+
+			`<span data-testid="partial-title-main">title-main-ok</span>`+
+			`<hx-partial hx-target="#partial-title-a" hx-swap="innerHTML ignoreTitle:true">`+
+			`<span data-testid="partial-title-payload">title-a-ok</span></hx-partial>`)
+	})
+
+	mux.HandleFunc("/partial-title-control", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<title>Partial Title Control</title>`+
+			`<span data-testid="partial-title-control-main">title-control-ok</span>`)
+	})
+
+	// Title fixtures: a normal title, an SVG title that must be ignored, and a
+	// titled body used with hx-swap="none".
+	mux.HandleFunc("/title-normal", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<title>Normal Title</title><span data-testid="title-normal-payload">title-normal-ok</span>`)
+	})
+	mux.HandleFunc("/title-head", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<head><title>Head Title</title></head><span data-testid="title-head-payload">title-head-ok</span>`)
+	})
+	mux.HandleFunc("/title-svg", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<svg width="10" height="10"><title>svg title</title><circle cx="5" cy="5" r="4"/></svg>`+
+			`<span data-testid="title-svg-payload">title-svg-ok</span>`)
+	})
+	mux.HandleFunc("/title-none", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<title>None Title</title><span data-testid="title-none-payload">title-none-ok</span>`)
+	})
+
+	// OOB with a selector relative to the requesting element.
+	mux.HandleFunc("/oob-relative", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<span data-testid="oob-relative-main-payload">oob-rel-main-ok</span>`+
+			`<div hx-swap-oob="innerHTML:next .oob-sibling" data-testid="oob-relative-payload">oob-rel-ok</div>`)
+	})
+
+	// A response made only of an OOB swap: the main target must stay untouched.
+	mux.HandleFunc("/oob-only", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<div id="oob-only-target" hx-swap-oob="innerHTML">oob-only-ok</div>`)
+	})
+
+	// CSS-transition fixture: same id as the existing node, with a fresh class
+	// and a data attribute that must not be copied from the existing node.
+	mux.HandleFunc("/css-fragment", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<div id="css-target" class="new-cls" data-new="yes" data-testid="css-target">css-new</div>`)
+	})
+
+	// Text-only payload for the outerHTML settle-target fallback.
+	mux.HandleFunc("/text-fragment", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `text-only`)
+	})
+
+	mux.HandleFunc("/boost-target", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<span data-testid="boost-payload">boost-ok</span>`)
+	})
+
+	mux.HandleFunc("/tall-fragment", func(w http.ResponseWriter, r *http.Request) {
+		writeHTML(w, `<div style="height:2000px" data-testid="tall-payload">tall-ok</div>`)
 	})
 
 	mux.HandleFunc("/script-fragment", func(w http.ResponseWriter, r *http.Request) {

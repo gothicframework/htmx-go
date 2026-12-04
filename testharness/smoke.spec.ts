@@ -53,7 +53,7 @@ test("harness boots htmx.wasm with a clean instantiation", async ({ page }) => {
 
   // window.htmx installed and reporting the upstream version.
   const version = await page.evaluate(() => (window as any).htmx?.version);
-  expect(version).toBe("4.0.0");
+  expect(version).toBe("4.0.2");
   const htmxType = await page.evaluate(() => typeof (window as any).htmx);
   expect(htmxType).toBe("object");
 

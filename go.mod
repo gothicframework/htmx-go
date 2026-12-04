@@ -4,7 +4,7 @@
 //
 // Versioning tracks upstream htmx: the module's Go major-version suffix follows
 // htmx's major version (htmx 4.x -> /v4) and the semver tags
-// mirror htmx's own releases. This tree mirrors htmx v4.0.0.
+// mirror htmx's own releases. This tree mirrors htmx v4.0.2.
 module github.com/gothicframework/htmx-go/v4
 
 go 1.26

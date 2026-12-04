@@ -6,7 +6,7 @@ Framework org. It reimplements htmx's client runtime in Go (compiled to
 `window.htmx` from inside the same WASM binary. Gothic's **core** module embeds it,
 giving Gothic apps a full htmx client without loading a separate JS file.
 
-This tree mirrors **htmx v4.0.0**.
+This tree mirrors **htmx v4.0.2**.
 
 ## Versioning — tracks upstream htmx
 
@@ -14,11 +14,11 @@ The module version follows htmx's version, not Gothic's:
 
 | htmx | module path | example tag |
 |------|-------------|-------------|
-| 4.x  | `github.com/gothicframework/htmx-go/v4` | `v4.0.0` |
+| 4.x  | `github.com/gothicframework/htmx-go/v4` | `v4.0.2` |
 
 - The Go **major-version suffix** (`/v2`, `/v4`) mirrors htmx's major version.
-- Semver tags mirror upstream htmx releases (this is `v4.0.0`).
-- `htmx.version` reported on `window` is the upstream string (`4.0.0`), so JS
+- Semver tags mirror upstream htmx releases (this is `v4.0.2`).
+- `htmx.version` reported on `window` is the upstream string (`4.0.2`), so JS
   tooling and extensions see the real version.
 
 When htmx ships an update, we ship the matching Go mirror.
@@ -114,7 +114,7 @@ on this to sign requests safely.
 
 ## What this is
 
-`htmx.go` is a **direct, function-by-function translation** of `htmx.js` (v4.0.0)
+`htmx.go` is a **direct, function-by-function translation** of `htmx.js` (v4.0.2)
 — not a reimplementation. Function names mirror the originals (`processNode`,
 `getTriggerSpecs`, `issueAjaxRequest`, `swapWithStyle`, `handleAjaxResponse`,
 `getInputValues`, …) so the two files diff side by side, and the same runtime
@@ -122,6 +122,9 @@ machinery is preserved:
 
 - The **internal-data model** (htmx's per-element/-event private state), keyed
   Go-side so it can hold timers, listener records, and closures.
+- A default request deadline (`defaultTimeout`, 60000 ms, overridable per
+  element through the `timeout` key of `hx-request`) mirroring upstream; a
+  timeout aborts the XHR and reports `htmx:error` with a timeout marker.
 - **`XMLHttpRequest`** request cycle (not `fetch`) — including `hx-sync` queue
   strategies (`drop`/`abort`/`replace`/`queue`), `hx-confirm`/`hx-prompt`,
   indicators, `hx-disabled-elt`, and the full `htmx:config:request` →
@@ -131,6 +134,8 @@ machinery is preserved:
   `changed`, `from`, `target`, `consume`, `queue`, `root`, `threshold`, plus
   `every` polling, `load`, `revealed`, `intersect`.
 - The complete **swap + settle pipeline**: all swap styles, `hx-swap-oob`,
+  `hx-partial` (a partial swaps into its own target; a partial-only response
+  never wipes the main target; `ignoreTitle` suppresses the response title),
   `select`/`select-oob`, attribute settling (`cloneAttributes`), preserved
   elements, focus/selection restoration, scroll/`show`, title handling, and the
   swap/settle **delays**.
@@ -182,7 +187,9 @@ verifiable against the reference `htmx.js` checked into this repo:
   based guarding, which the port does not adopt.
 - **`hx-vars` and `hx-params` are still honored** — removed upstream in 4.0 —
   because v2-era user layouts continue to use them.
-- **Config keys keep the v2 names** where 4.0 renamed them (e.g. `disableSelector`).
+- **Config keys keep the v2 names** where 4.0 renamed them (e.g.
+  `disableSelector`); the request deadline is the exception, using upstream's
+  `defaultTimeout` name and 60000 ms default.
 - **Cleanup visits only what htmx initialized.** Removing a swapped subtree scans
   it in JS for the internal `__htmxGoId` marker and releases just those elements;
   upstream fires `htmx:beforeCleanupElement` / `htmx:afterCleanupElement` for
@@ -199,7 +206,7 @@ Two layers of browser tests cover the port against a live DOM:
 - **`testharness/`** — a Playwright harness that loads `htmx.wasm` + `wasm_exec.js`
   in a real page and exercises request/swap/history/trigger behaviour, the
   `RequestTransformer` seam, `ext/sigv4`, scope-tied cancellation, and the Topic
-  bridge (~78 browser tests across the spec files, v4 and legacy surface).
+  bridge (~123 browser tests across the spec files, v4 and legacy surface).
 - **The Gothic e2e Playwright gate** runs the whole framework — with htmx supplied
   by `core.wasm` — end to end (191/191 chromium at the time of writing).
 
@@ -267,7 +274,7 @@ It records, per port, the upstream repo and the pinned version:
 
 | Port | Upstream | Pinned | Where the code says so |
 |---|---|---|---|
-| `htmx` | `bigskysoftware/htmx` (release) | `4.0.0` | `htmx.go` `const Version` |
+| `htmx` | `bigskysoftware/htmx` (release) | `4.0.2` | `htmx.go` `const Version` |
 | `preload` | `bigskysoftware/htmx-extensions` → `src/preload/package.json` | `2.0.1` | `ext/preload/preload.go` header |
 | `sigv4` | (Gothic-original — no upstream package) | `n/a` | `ext/sigv4/` |
 
@@ -295,8 +302,8 @@ it never opens a PR and never edits a pin. Run the detector locally with
 ```
 htmx-go/
 ├── go.mod                 # module .../htmx-go/v4, tracks htmx 4.x
-├── htmx.go                # the Go/WASM port (~4.9k lines, package htmx)
-├── htmx.js                # upstream source this mirrors (v4.0.0), for diffing
+├── htmx.go                # the Go/WASM port (~6.3k lines, package htmx)
+├── htmx.js                # upstream source this mirrors (v4.0.2), for diffing
 ├── transformer.go         # the in-path RequestTransformer seam
 ├── cmd/htmx-wasm/         # standalone build entrypoint
 ├── testharness/           # Playwright browser-validation harness (+ built .wasm)

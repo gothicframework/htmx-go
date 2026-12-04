@@ -4,7 +4,7 @@
 // (https://htmx.org), maintained by the Gothic Framework org and imported by the
 // core module's server-side WASM runtime in place of the vendored htmx.min.js.
 //
-// It is a direct, function-by-function translation of htmx v4.0.0: the same
+// It is a direct, function-by-function translation of htmx v4.0.2: the same
 // internal-data model, trigger tokenizer, XMLHttpRequest request cycle, swap +
 // settle pipeline, history support, and extension API. Function names mirror the
 // originals so the two files can be diffed side by side. Where htmx uses
@@ -27,7 +27,7 @@ import (
 )
 
 // Version is the upstream htmx release this port mirrors.
-const Version = "4.0.0"
+const Version = "4.0.2"
 
 // ---------------------------------------------------------------------------
 // JS handles / tiny helpers (Go equivalents of implicit JS globals)
@@ -223,11 +223,8 @@ type nodeData struct {
 	listenerInfos      []listenerInfo
 	cancelled          bool
 	triggeredOnce      bool
-	delayed            js.Value
-	hasDelayed         bool
-	throttle           js.Value
-	hasThrottle        bool
-	lastValue          map[*triggerSpec]map[int]string // WeakMap<spec, WeakMap<elt, value>>
+	triggerSpecs       []*triggerSpec
+	changedValues      map[int]string // last value seen per event target
 	loaded             bool
 	path               string
 	verb               string
@@ -236,6 +233,7 @@ type nodeData struct {
 	requestCount       int
 	xhr                js.Value
 	hasXhr             bool
+	requestGen         int
 	queuedRequests     []func()
 	abortable          bool
 	firstInitCompleted bool
@@ -516,9 +514,66 @@ func normalizeScriptTags(fragment js.Value) {
 
 var headStripRe = regexp.MustCompile(`(?is)<head(\s[^>]*)?>.*?</head>`)
 
+var (
+	hxOpenTagRe  = regexp.MustCompile(`(?i)<hx-([a-z]+)(\s+|>)`)
+	hxCloseTagRe = regexp.MustCompile(`(?i)</hx-[a-z]+>`)
+)
+
+// convertHxTags turns <hx-partial ...> / <hx-oob ...> into
+// <template hx type="partial" ...> so the fragment parser keeps their content
+// inert until the swap pipeline routes it. </hx-*> closes the template.
+func convertHxTags(response string) string {
+	response = hxOpenTagRe.ReplaceAllString(response, `<template hx type="$1"$2`)
+	return hxCloseTagRe.ReplaceAllString(response, `</template>`)
+}
+
+// findNonSvgTitle returns the first <title> that is not inside an SVG: an SVG
+// title names a drawing, it is not the document title.
+func findNonSvgTitle(fragment js.Value) js.Value {
+	titles := fragment.Call("querySelectorAll", "title")
+	for i := 0; i < titles.Get("length").Int(); i++ {
+		t := titles.Index(i)
+		if !asElement(t).Call("closest", "svg").Truthy() {
+			return t
+		}
+	}
+	return null
+}
+
+// cssEscape escapes an id for a selector. CSS.escape is feature-detected and
+// the fallback stays conservative: escaping anything outside the identifier set
+// is always valid even when the platform API is missing.
+func cssEscape(s string) string {
+	css := global.Get("CSS")
+	if css.Truthy() && css.Get("escape").Type() == js.TypeFunction {
+		if v, ok := jsTry(css, "escape", s); ok {
+			return v.String()
+		}
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // makeFragment builds a DocumentFragment (with a .title expando) from response HTML.
 func makeFragment(response string) js.Value {
-	responseWithNoHead := headStripRe.ReplaceAllString(response, "")
+	response = convertHxTags(response)
+	// The head is dropped before parsing, so read its <title> first.
+	headTitle := js.ValueOf("")
+	responseWithNoHead := headStripRe.ReplaceAllStringFunc(response, func(match string) string {
+		if headTitle.String() == "" {
+			headTitle = parseHTML(match).Get("title")
+		}
+		return ""
+	})
 	startTag := getStartTag(responseWithNoHead)
 	var fragment js.Value
 	switch startTag {
@@ -531,15 +586,16 @@ func makeFragment(response string) js.Value {
 		fragment = global.Get("DocumentFragment").New()
 		doc := parseHTML(responseWithNoHead)
 		takeChildrenFor(fragment, doc.Get("body"))
-		fragment.Set("title", doc.Get("title"))
+		fragment.Set("title", headTitle)
 	default:
 		doc := parseHTML(`<body><template class="internal-htmx-wrapper">` + responseWithNoHead + `</template></body>`)
 		fragment = doc.Call("querySelector", "template").Get("content")
-		fragment.Set("title", doc.Get("title"))
-		titleElement := fragment.Call("querySelector", "title")
-		if titleElement.Truthy() && nodeID(titleElement.Get("parentNode")) == nodeID(fragment) {
+		fragment.Set("title", headTitle)
+	}
+	if fragment.Truthy() && fragment.Get("title").String() == "" {
+		if titleElement := findNonSvgTitle(fragment); titleElement.Truthy() {
+			fragment.Set("title", titleElement.Get("textContent"))
 			titleElement.Call("remove")
-			fragment.Set("title", titleElement.Get("innerText"))
 		}
 	}
 	if fragment.Truthy() {
@@ -849,6 +905,8 @@ func querySelectorAllExt(elt js.Value, selector string, global_ bool) []js.Value
 			item = getRootNode(elt, global_)
 		case sel == "host":
 			item = elt.Call("getRootNode").Get("host")
+		case sel == "this":
+			item = elt
 		default:
 			unprocessed = append(unprocessed, sel)
 		}
@@ -1107,53 +1165,70 @@ func mergeSettleInfo(si *settleInfo, mirror js.Value) {
 	}
 }
 
-func oobSwap(oobValue string, oobElement js.Value, si *settleInfo, rootNode js.Value) string {
-	if !rootNode.Truthy() {
-		rootNode = getDocument()
+var reOobSplit = regexp.MustCompile(`^(\S+):(.+)$`)
+
+// oobSwap routes one hx-swap-oob element into its target(s). sourceElement
+// anchors relative selectors (closest/find/next/previous) to the request's
+// source, while plain selectors resolve from the source's root node. It returns
+// true when at least one target received the swap.
+func oobSwap(oobValue string, oobElement js.Value, si *settleInfo, sourceElement js.Value) bool {
+	selector := ""
+	if id := getRawAttribute(oobElement, "id"); id != "" {
+		selector = "#" + cssEscape(id)
 	}
-	selector := "#" + global.Get("CSS").Call("escape", getRawAttribute(oobElement, "id")).String()
 	swapStyle := "outerHTML"
-	if oobValue == "true" {
-		// do nothing
-	} else if idx := strings.Index(oobValue, ":"); idx > 0 {
-		swapStyle = normalizeSwapStyle(oobValue[:idx])
-		selector = oobValue[idx+1:]
-	} else {
+	if m := reOobSplit.FindStringSubmatch(oobValue); m != nil {
+		// "swapStyle:selector"; the style token cannot contain whitespace, the
+		// selector may.
+		swapStyle = normalizeSwapStyle(m[1])
+		selector = m[2]
+	} else if oobValue != "" && oobValue != "true" {
 		swapStyle = normalizeSwapStyle(oobValue)
 	}
 	oobElement.Call("removeAttribute", "hx-swap-oob")
 	oobElement.Call("removeAttribute", "data-hx-swap-oob")
 
-	targets := querySelectorAllExt(rootNode, selector, false)
-	if len(targets) > 0 {
-		for _, target := range targets {
-			oobElementClone := oobElement.Call("cloneNode", true)
-			fragment := getDocument().Call("createDocumentFragment")
-			fragment.Call("appendChild", oobElementClone)
-			if !isInlineSwap(swapStyle, target) {
-				fragment = asParentNode(oobElementClone)
-			}
-			details := newObject()
-			details.Set("shouldSwap", true)
-			details.Set("target", target)
-			details.Set("fragment", fragment)
-			target = details.Get("target")
-			if details.Get("shouldSwap").Bool() {
-				handlePreservedElements(fragment)
-				swapWithStyle(swapStyle, target, target, fragment, si)
-				restorePreservedElements()
-			}
+	// With no id and no selector there is nothing to target. The element stays
+	// in the fragment, where it is ordinary main-swap content (upstream leaves
+	// it in place too).
+	if selector == "" {
+		return false
+	}
+	if !sourceElement.Truthy() {
+		sourceElement = getDocument().Get("body")
+	}
+	targets := querySelectorAllExt(sourceElement, selector, false)
+	if len(targets) == 0 {
+		if parent := oobElement.Get("parentNode"); parent.Truthy() {
+			parent.Call("removeChild", oobElement)
 		}
-		oobElement.Get("parentNode").Call("removeChild", oobElement)
-	} else {
-		oobElement.Get("parentNode").Call("removeChild", oobElement)
 		// v4 has no oob events; a missing OOB target is a logged error.
 		d := newObject()
 		d.Set("event", "htmx:oobErrorNoTarget")
 		d.Set("target", selector)
 		logError(d)
+		return false
 	}
-	return oobValue
+	for _, target := range targets {
+		oobElementClone := oobElement.Call("cloneNode", true)
+		fragment := getDocument().Call("createDocumentFragment")
+		fragment.Call("appendChild", oobElementClone)
+		if !isInlineSwap(swapStyle, target) {
+			fragment = asParentNode(oobElementClone)
+		}
+		details := newObject()
+		details.Set("shouldSwap", true)
+		details.Set("target", target)
+		details.Set("fragment", fragment)
+		target = details.Get("target")
+		if details.Get("shouldSwap").Bool() {
+			handlePreservedElements(fragment)
+			swapWithStyle(swapStyle, sourceElement, target, fragment, si)
+			restorePreservedElements()
+		}
+	}
+	oobElement.Get("parentNode").Call("removeChild", oobElement)
+	return true
 }
 
 func restorePreservedElements() {
@@ -1163,6 +1238,9 @@ func restorePreservedElements() {
 	}
 	for _, preservedElt := range jsArrayToSlice(pantry.Get("children")) {
 		existingElement := find(js.ValueOf("#"+preservedElt.Get("id").String()), "")
+		if !existingElement.Truthy() || existingElement.Equal(preservedElt) {
+			continue
+		}
 		existingElement.Get("parentNode").Call("moveBefore", preservedElt, existingElement)
 		existingElement.Call("remove")
 	}
@@ -1204,7 +1282,13 @@ func handleAttributes(parentNode, fragment js.Value, si *settleInfo) {
 		oldNode := parentEl.Call("querySelector", normalizedTag+"[id='"+normalizedID+"']")
 		if oldNode.Truthy() && nodeID(oldNode) != nodeID(parentEl) {
 			newAttributes := newNode.Call("cloneNode")
-			cloneAttributes(newNode, oldNode)
+			for _, a := range []string{"class", "style", "width", "height"} {
+				if oldNode.Call("hasAttribute", a).Bool() {
+					newNode.Call("setAttribute", a, oldNode.Call("getAttribute", a))
+				} else {
+					newNode.Call("removeAttribute", a)
+				}
+			}
 			nn := newNode
 			na := newAttributes
 			si.tasks = append(si.tasks, func() { cloneAttributes(nn, na) })
@@ -1283,6 +1367,14 @@ func deInitNode(element js.Value) {
 	if d.hasTimeout {
 		global.Call("clearTimeout", d.timeout)
 	}
+	for _, spec := range d.triggerSpecs {
+		if spec.timeout.Truthy() {
+			global.Call("clearTimeout", spec.timeout)
+		}
+		if spec.throttleTimeout.Truthy() {
+			global.Call("clearTimeout", spec.throttleTimeout)
+		}
+	}
 	for _, info := range d.listenerInfos {
 		if info.on.Truthy() {
 			info.on.Call("removeEventListener", info.trigger, info.listener)
@@ -1359,11 +1451,18 @@ func swapOuterHTML(target, fragment js.Value, si *settleInfo) {
 		newElt = eltBeforeNewContent.Get("nextSibling")
 	}
 	si.elts = filterElts(si.elts, target)
+	addedElement := false
 	for newElt.Truthy() && nodeID(newElt) != nodeID(target) {
 		if isElement(newElt) {
 			si.elts = append(si.elts, newElt)
+			addedElement = true
 		}
 		newElt = newElt.Get("nextSibling")
+	}
+	// With no element content the parent becomes the settle target; a text-only
+	// replacement still needs a live node for the settle events.
+	if !addedElement && parentNode.Truthy() {
+		si.elts = append(si.elts, parentNode)
 	}
 	cleanUpElement(target)
 	target.Call("remove")
@@ -2005,20 +2104,23 @@ func normalizeSwapStyle(style string) string {
 	return style
 }
 
-func findAndSwapOobElements(fragment js.Value, si *settleInfo, rootNode js.Value) bool {
+func findAndSwapOobElements(fragment js.Value, si *settleInfo, sourceElement js.Value) (found, swapped bool) {
 	oobElts := jsArrayToSlice(findAll(fragment, "[hx-swap-oob], [data-hx-swap-oob]"))
 	for _, oobElement := range oobElts {
 		if cfgBool("allowNestedOobSwaps") || !oobElement.Get("parentElement").Truthy() {
 			oobValue := getAttributeValue(oobElement, "hx-swap-oob")
 			if oobValue != "" {
-				oobSwap(oobValue, oobElement, si, rootNode)
+				found = true
+				if oobSwap(oobValue, oobElement, si, sourceElement) {
+					swapped = true
+				}
 			}
 		} else {
 			oobElement.Call("removeAttribute", "hx-swap-oob")
 			oobElement.Call("removeAttribute", "data-hx-swap-oob")
 		}
 	}
-	return len(oobElts) > 0
+	return found, swapped
 }
 
 // swapOptions mirrors SwapOptions.
@@ -2044,12 +2146,92 @@ type swapSpecT struct {
 	hasTransition  bool
 	ignoreTitle    bool
 	hasIgnoreTitle bool
+	swapEmpty      bool
+	hasSwapEmpty   bool
 	scroll         string
 	scrollTarget   string
 	show           string
 	showTarget     string
 	focusScroll    bool
 	hasFocusScroll bool
+}
+
+// partialTask is one target insertion produced by an <hx-partial> element.
+type partialTask struct {
+	fragment js.Value
+	target   js.Value
+	spec     *swapSpecT
+}
+
+// fragmentChildElementCount counts the element children a main swap would
+// insert. A parsed full document can still carry its <body> wrapper (the
+// upstream fragment keeps it), and in that case the body is the content root.
+func fragmentChildElementCount(fragment js.Value) int {
+	if body := fragment.Call("querySelector", "body"); body.Truthy() {
+		return body.Get("childElementCount").Int()
+	}
+	return fragment.Get("childElementCount").Int()
+}
+
+// processPartials converts every <hx-partial> in the response fragment into a
+// swap task and removes its template from the fragment. A partial resolves its
+// target against the request source, with its own hx-target (`#id` fallback),
+// its own hx-swap specification, and its own copy of the template content.
+// A target-less selector still produces a task with no target, which keeps a
+// partial-only response from wiping the main target. Returns whether any
+// partial asked to ignore the document title.
+func processPartials(fragment, sourceElement, eventInfo js.Value) ([]partialTask, bool) {
+	var tasks []partialTask
+	ignoreTitle := false
+	for _, templateElt := range jsArrayToSlice(fragment.Call("querySelectorAll", "template[hx]")) {
+		typ := templateElt.Call("getAttribute", "type").String()
+		if typ == "partial" {
+			targetSelector := getAttributeValue(templateElt, "hx-target")
+			if targetSelector == "" {
+				if id := getRawAttribute(templateElt, "id"); id != "" {
+					targetSelector = "#" + cssEscape(id)
+				}
+			}
+			if targetSelector != "" {
+				content := templateElt.Get("content")
+				if cfgBool("allowScriptTags") {
+					normalizeScriptTags(content)
+				} else {
+					for _, s := range jsArrayToSlice(content.Call("querySelectorAll", "script")) {
+						s.Call("remove")
+					}
+				}
+				swapAttr := getAttributeValue(templateElt, "hx-swap")
+				spec := getSwapSpecification(templateElt, swapAttr, true)
+				if spec.ignoreTitle {
+					ignoreTitle = true
+				}
+				targets := querySelectorAllExt(sourceElement, targetSelector, false)
+				if len(targets) == 0 {
+					targets = []js.Value{null}
+				}
+				for _, target := range targets {
+					tasks = append(tasks, partialTask{
+						fragment: content.Call("cloneNode", true),
+						target:   target,
+						spec:     spec,
+					})
+				}
+			}
+		} else {
+			// Non-partial <hx-*> directives are extension hooks. The port's task
+			// list is Go-side, so an extension can observe the event but cannot
+			// append swap tasks the way the JS engine's task array allows.
+			detail := newObject()
+			detail.Set("sourceElement", sourceElement)
+			if eventInfo.Truthy() {
+				detail.Set("eventInfo", eventInfo)
+			}
+			triggerEvent(templateElt, "htmx:process:"+typ, detail)
+		}
+		templateElt.Call("remove")
+	}
+	return tasks, ignoreTitle
 }
 
 // swap implements the complete swapping pipeline.
@@ -2064,10 +2246,6 @@ func swap(target js.Value, content string, spec *swapSpecT, opts *swapOptions) {
 	doSwap := func() {
 		maybeCall(opts.beforeSwapCallback)
 		target = resolveTarget(target, undefined)
-		var rootNode js.Value = getDocument()
-		if opts.contextElement.Truthy() {
-			rootNode = getRootNode(opts.contextElement, false)
-		}
 
 		activeElt := getDocument().Get("activeElement")
 		selElt := activeElt
@@ -2078,49 +2256,63 @@ func swap(target js.Value, content string, spec *swapSpecT, opts *swapOptions) {
 		}
 		si := makeSettleInfo(target)
 
-		if spec.swapStyle == "textContent" {
-			// v4 cleans up the htmx state of the outgoing content before the
-			// text replaces it (the built-in style's engine step). The text is
-			// the PARSED fragment's text — fragment.textContent, not the raw
-			// response markup, which would land as escaped literal text.
-			for _, child := range jsArrayToSlice(target.Get("children")) {
-				cleanUpElement(child)
-			}
-			fragment := makeFragment(content)
-			target.Set("textContent", fragment.Get("textContent"))
+		sourceElement := target
+		if opts.contextElement.Truthy() {
+			sourceElement = opts.contextElement
+		}
+		fragment := makeFragment(content)
+		if opts.title.Truthy() {
+			si.title = opts.title
 		} else {
-			fragment := makeFragment(content)
-			if opts.title.Truthy() {
-				si.title = opts.title
-			} else {
-				si.title = fragment.Get("title")
+			si.title = fragment.Get("title")
+		}
+		if opts.historyRequest {
+			if he := fragment.Call("querySelector", "[hx-history-elt],[data-hx-history-elt]"); he.Truthy() {
+				fragment = he
 			}
-			if opts.historyRequest {
-				if he := fragment.Call("querySelector", "[hx-history-elt],[data-hx-history-elt]"); he.Truthy() {
-					fragment = he
+		}
+		partials, partialIgnoreTitle := processPartials(fragment, sourceElement, opts.eventInfo)
+		if partialIgnoreTitle {
+			si.title = null
+		}
+		hadOOB := false
+		if opts.selectOOB != "" {
+			for _, sel := range strings.Split(opts.selectOOB, ",") {
+				pieces := strings.SplitN(sel, ":", 2)
+				id := strings.TrimPrefix(strings.TrimSpace(pieces[0]), "#")
+				oobValue := "true"
+				if len(pieces) > 1 {
+					oobValue = pieces[1]
+				}
+				oobElement := fragment.Call("querySelector", "#"+cssEscape(id))
+				if oobElement.Truthy() && oobSwap(oobValue, oobElement, si, sourceElement) {
+					hadOOB = true
 				}
 			}
-			if opts.selectOOB != "" {
-				for _, sel := range strings.Split(opts.selectOOB, ",") {
-					pieces := strings.SplitN(sel, ":", 2)
-					id := strings.TrimSpace(pieces[0])
-					id = strings.TrimPrefix(id, "#")
-					oobValue := "true"
-					if len(pieces) > 1 {
-						oobValue = pieces[1]
-					}
-					oobElement := fragment.Call("querySelector", "#"+id)
-					if oobElement.Truthy() {
-						oobSwap(oobValue, oobElement, si, rootNode)
-					}
-				}
-			}
-			findAndSwapOobElements(fragment, si, rootNode)
-			for _, template := range jsArrayToSlice(findAll(fragment, "template")) {
-				if template.Get("content").Truthy() && findAndSwapOobElements(template.Get("content"), si, rootNode) {
+		}
+		if _, swapped := findAndSwapOobElements(fragment, si, sourceElement); swapped {
+			hadOOB = true
+		}
+		for _, template := range jsArrayToSlice(findAll(fragment, "template")) {
+			if template.Get("content").Truthy() {
+				if _, swapped := findAndSwapOobElements(template.Get("content"), si, sourceElement); swapped {
+					hadOOB = true
 					template.Call("remove")
 				}
 			}
+		}
+		// A response made only of partials (or of OOB swaps, unless the config
+		// opted out) must never wipe the main target; swapEmpty can override.
+		hasPartials := len(partials) > 0 || (hadOOB && !cfgBool("allowEmptySwapAfterOOB"))
+		swapEmpty := !hasPartials
+		if spec.hasSwapEmpty {
+			swapEmpty = spec.swapEmpty
+		}
+		performMain := spec.swapStyle == "delete" ||
+			fragmentChildElementCount(fragment) > 0 ||
+			strings.TrimSpace(fragment.Get("textContent").String()) != "" ||
+			swapEmpty
+		if performMain {
 			if opts.selectStr != "" {
 				newFragment := getDocument().Call("createDocumentFragment")
 				for _, node := range jsArrayToSlice(fragment.Call("querySelectorAll", opts.selectStr)) {
@@ -2128,8 +2320,25 @@ func swap(target js.Value, content string, spec *swapSpecT, opts *swapOptions) {
 				}
 				fragment = newFragment
 			}
-			handlePreservedElements(fragment)
-			swapWithStyle(spec.swapStyle, opts.contextElement, target, fragment, si)
+			if spec.swapStyle == "textContent" {
+				// Text replacement destroys the children, so preservation does not
+				// apply here.
+				for _, child := range jsArrayToSlice(target.Get("children")) {
+					cleanUpElement(child)
+				}
+				target.Set("textContent", fragment.Get("textContent"))
+			} else {
+				handlePreservedElements(fragment)
+				swapWithStyle(spec.swapStyle, opts.contextElement, target, fragment, si)
+				restorePreservedElements()
+			}
+		}
+		for _, partial := range partials {
+			if !partial.target.Truthy() {
+				continue
+			}
+			handlePreservedElements(partial.fragment)
+			swapWithStyle(partial.spec.swapStyle, sourceElement, partial.target, partial.fragment, si)
 			restorePreservedElements()
 		}
 
@@ -2161,7 +2370,11 @@ func swap(target js.Value, content string, spec *swapSpecT, opts *swapOptions) {
 		}
 		maybeCall(opts.afterSwapCallback)
 
-		if !spec.ignoreTitle {
+		if spec.ignoreTitle {
+			si.title = null
+		}
+		// A none swap never touches the document title.
+		if !spec.ignoreTitle && spec.swapStyle != "none" {
 			handleTitle(jstr(si.title))
 		}
 
@@ -2189,7 +2402,14 @@ func swap(target js.Value, content string, spec *swapSpecT, opts *swapOptions) {
 					anchorTarget.Call("scrollIntoView", o)
 				}
 			}
-			updateScrollState(si.elts, spec)
+			// An outerHTML swap replaces the target; scroll/show resolve from the
+			// node that now occupies its place (or the parent when the replacement
+			// had no element content).
+			scrollTarget := target
+			if spec.swapStyle == "outerHTML" && len(si.elts) > 0 {
+				scrollTarget = si.elts[0]
+			}
+			updateScrollState(scrollTarget, spec)
 			maybeCall(opts.afterSettleCallback)
 		}
 
@@ -2467,10 +2687,30 @@ type triggerSpec struct {
 	hasQueue     bool
 	root         string
 	threshold    string
+
+	// Pending-trigger state is per specification, not per element: two triggers
+	// in the same hx-trigger value have independent timers, and a new event only
+	// replaces pending work from the specifications that share that value.
+	timeout         js.Value
+	throttleTimeout js.Value
+	throttled       bool
+	throttledEvent  js.Value
+	siblings        []*triggerSpec
 }
 
 func newTriggerSpec(trigger string) *triggerSpec {
-	return &triggerSpec{trigger: trigger, eventFilter: null}
+	return &triggerSpec{trigger: trigger, eventFilter: null, timeout: null,
+		throttleTimeout: null, throttledEvent: null}
+}
+
+// linkTriggerSpecs gives every specification parsed from one hx-trigger value a
+// reference to the same slice, so a firing trigger can cancel the pending
+// delay/throttle work of its siblings.
+func linkTriggerSpecs(specs []*triggerSpec) []*triggerSpec {
+	for _, spec := range specs {
+		spec.siblings = specs
+	}
+	return specs
 }
 
 func parseAndCacheTrigger(elt js.Value, explicitTrigger string) []*triggerSpec {
@@ -2595,7 +2835,7 @@ func getTriggerSpecs(elt js.Value) []*triggerSpec {
 	explicitTrigger := getAttributeValue(elt, "hx-trigger")
 	var triggerSpecs []*triggerSpec
 	if explicitTrigger != "" {
-		triggerSpecs = parseAndCacheTrigger(elt, explicitTrigger)
+		triggerSpecs = linkTriggerSpecs(parseAndCacheTrigger(elt, explicitTrigger))
 	}
 	if len(triggerSpecs) > 0 {
 		return triggerSpecs
@@ -2743,17 +2983,71 @@ func wireEventListener(elt js.Value, handler triggerHandler, nodeData *nodeData,
 	} else {
 		eltsToListenOn = []js.Value{elt}
 	}
-	if spec.changed {
-		if elementData.lastValue == nil {
-			elementData.lastValue = map[*triggerSpec]map[int]string{}
-		}
-		for _, eltToListenOn := range eltsToListenOn {
-			if elementData.lastValue[spec] == nil {
-				elementData.lastValue[spec] = map[int]string{}
+
+	// inner is the trigger body after delay/throttle: value-change gating, the
+	// once latch, then the request handler.
+	var inner func(evt js.Value)
+	var timed func(evt js.Value)
+	inner = func(evt js.Value) {
+		if spec.changed {
+			target := evt.Get("target")
+			typ := jstr(target.Get("type"))
+			// Checkboxes and radios always count as changed: their value is not
+			// what the user changes, their checked state is.
+			if typ != "checkbox" && typ != "radio" {
+				value := jstr(target.Get("value"))
+				if elementData.changedValues == nil {
+					elementData.changedValues = map[int]string{}
+				}
+				id := nodeID(target)
+				if prev, ok := elementData.changedValues[id]; ok && prev == value {
+					return
+				}
+				elementData.changedValues[id] = value
 			}
-			elementData.lastValue[spec][nodeID(eltToListenOn)] = jstr(eltToListenOn.Get("value"))
+		}
+		if spec.once {
+			if elementData.triggeredOnce {
+				return
+			}
+			elementData.triggeredOnce = true
+		}
+		triggerEvent(elt, "htmx:trigger", undefined)
+		handler(elt, evt)
+	}
+
+	timed = inner
+	if spec.hasThrottle && spec.throttle > 0 {
+		timed = func(evt js.Value) {
+			if spec.throttled {
+				// Keep the latest event and deliver it when the window closes.
+				spec.throttledEvent = evt
+				return
+			}
+			spec.throttled = true
+			inner(evt)
+			spec.throttleTimeout = getWindow().Call("setTimeout", js.FuncOf(func(js.Value, []js.Value) any {
+				spec.throttled = false
+				if spec.throttledEvent.Truthy() {
+					pending := spec.throttledEvent
+					spec.throttledEvent = null
+					timed(pending)
+				}
+				return nil
+			}), spec.throttle)
+		}
+	} else if spec.hasDelay && spec.delay > 0 {
+		timed = func(evt js.Value) {
+			if spec.timeout.Truthy() {
+				global.Call("clearTimeout", spec.timeout)
+			}
+			spec.timeout = getWindow().Call("setTimeout", js.FuncOf(func(js.Value, []js.Value) any {
+				inner(evt)
+				return nil
+			}), spec.delay)
 		}
 	}
+
 	for _, eltToListenOn := range eltsToListenOn {
 		eltToListenOn := eltToListenOn
 		var eventListener js.Func
@@ -2784,50 +3078,18 @@ func wireEventListener(elt js.Value, handler triggerHandler, nodeData *nodeData,
 						return nil
 					}
 				}
-				if spec.once {
-					if elementData.triggeredOnce {
-						return nil
-					}
-					elementData.triggeredOnce = true
-				}
-				if spec.changed {
-					node := evt.Get("target")
-					value := jstr(node.Get("value"))
-					lv := elementData.lastValue[spec]
-					if lv != nil {
-						if prev, ok := lv[nodeID(node)]; ok && prev == value {
-							return nil
+				// A new trigger replaces pending delayed or throttled work from
+				// every specification sharing this hx-trigger value. Events that
+				// only reach hx-on handlers never enter this path.
+				if spec.trigger != "every" {
+					for _, other := range spec.siblings {
+						if other.timeout.Truthy() {
+							global.Call("clearTimeout", other.timeout)
 						}
-						lv[nodeID(node)] = value
+						other.throttledEvent = null
 					}
 				}
-				if elementData.hasDelayed {
-					global.Call("clearTimeout", elementData.delayed)
-				}
-				if elementData.hasThrottle {
-					return nil
-				}
-				if spec.hasThrottle && spec.throttle > 0 {
-					if !elementData.hasThrottle {
-						triggerEvent(elt, "htmx:trigger", undefined)
-						handler(elt, evt)
-						elementData.throttle = getWindow().Call("setTimeout", js.FuncOf(func(js.Value, []js.Value) any {
-							elementData.hasThrottle = false
-							return nil
-						}), spec.throttle)
-						elementData.hasThrottle = true
-					}
-				} else if spec.hasDelay && spec.delay > 0 {
-					elementData.delayed = getWindow().Call("setTimeout", js.FuncOf(func(js.Value, []js.Value) any {
-						triggerEvent(elt, "htmx:trigger", undefined)
-						handler(elt, evt)
-						return nil
-					}), spec.delay)
-					elementData.hasDelayed = true
-				} else {
-					triggerEvent(elt, "htmx:trigger", undefined)
-					handler(elt, evt)
-				}
+				timed(evt)
 			}
 			return nil
 		})
@@ -2978,14 +3240,23 @@ func addTriggerHandler(elt js.Value, spec *triggerSpec, nodeData *nodeData, hand
 		observer := global.Get("IntersectionObserver").New(js.FuncOf(func(_ js.Value, args []js.Value) any {
 			entries := args[0]
 			for i := 0; i < entries.Get("length").Int(); i++ {
-				if entries.Index(i).Get("isIntersecting").Bool() {
-					triggerEvent(elt, "intersect", undefined)
+				entry := entries.Index(i)
+				if entry.Get("isIntersecting").Bool() {
+					// The observed element fires the trigger; with from: it is
+					// not the requesting element.
+					triggerEvent(entry.Get("target"), "intersect", undefined)
 					break
 				}
 			}
 			return nil
 		}), observerOptions)
-		observer.Call("observe", asElement(elt))
+		fromElts := []js.Value{asElement(elt)}
+		if spec.from != "" {
+			fromElts = querySelectorAllExt(elt, spec.from, false)
+		}
+		for _, fromElt := range fromElts {
+			observer.Call("observe", fromElt)
+		}
 		wireEventListener(asElement(elt), handler, nodeData, spec, false)
 	case !nodeData.firstInitCompleted && spec.trigger == "load":
 		if !maybeFilterEvent(spec, elt, makeEvent("load", loadDetail(elt))) {
@@ -3171,6 +3442,7 @@ func initNode(elt js.Value) {
 	triggerEvent(elt, "htmx:before:init", undefined)
 	nodeData := getInternalData(elt)
 	triggerSpecs := getTriggerSpecs(elt)
+	nodeData.triggerSpecs = triggerSpecs
 	hasExplicitHttpAction := processVerbs(elt, nodeData, triggerSpecs)
 	if !hasExplicitHttpAction {
 		// v4: boosting is per-element (no ancestor inheritance), `false` means
@@ -3309,6 +3581,11 @@ func triggerEvent(elt js.Value, eventName string, detail js.Value) bool {
 		ei := newObject()
 		ei.Set("errorInfo", detail)
 		triggerEvent(elt, "htmx:error", ei)
+	}
+	// A cancelled detail suppresses the DOM dispatch (upstream's
+	// !detail?.cancelled guard) and reports the event as not dispatched.
+	if detail.Get("cancelled").Truthy() {
+		return false
 	}
 	eventResult := elt.Call("dispatchEvent", event).Bool()
 	kebabName := kebabEventName(eventName)
@@ -3685,7 +3962,7 @@ func getValueFromInput(elt js.Value) js.Value {
 	return elt.Get("value")
 }
 
-func processInputValue(processed *[]js.Value, formData js.Value, errors *[]js.Value, elt js.Value, validate bool) {
+func processInputValue(processed *[]js.Value, formData js.Value, errors *[]js.Value, elt js.Value, validate bool, isGet bool) {
 	if !elt.Truthy() || haveSeenNode(*processed, elt) {
 		return
 	}
@@ -3715,6 +3992,19 @@ func processInputValue(processed *[]js.Value, formData js.Value, errors *[]js.Va
 			}
 			addValueToFormData(name, value, formData)
 		})
+	} else if elt.Get("querySelectorAll").Truthy() {
+		// A form control or a container can carry named descendants of its own.
+		// GET only collects them for form controls; a POST body may collect them
+		// from any element except the document body. Explicit hx-include always
+		// collects.
+		tag := jstr(elt.Get("tagName"))
+		collectDescendants := tag == "INPUT" || tag == "SELECT" || tag == "TEXTAREA" ||
+			tag == "FIELDSET" || (!isGet && tag != "BODY")
+		if collectDescendants {
+			for _, input := range jsArrayToSlice(elt.Call("querySelectorAll", "[name]:not(button)")) {
+				processInputValue(processed, formData, errors, input, validate, isGet)
+			}
+		}
 	}
 }
 
@@ -3776,22 +4066,24 @@ func getInputValues(elt js.Value, verb string) (errors []js.Value, formData, val
 		validate = validate && internalData.lastButtonClicked.Get("formNoValidate").Bool() != true
 	}
 	if verb != "get" {
-		processInputValue(&processed, priorityFormData, &errors, getRelatedForm(elt), validate)
+		processInputValue(&processed, priorityFormData, &errors, getRelatedForm(elt), validate, false)
 	}
-	processInputValue(&processed, formData, &errors, elt, validate)
-	if internalData.lastButtonClicked.Truthy() || jstr(elt.Get("tagName")) == "BUTTON" ||
-		(jstr(elt.Get("tagName")) == "INPUT" && getRawAttribute(elt, "type") == "submit") {
-		button := internalData.lastButtonClicked
-		if !button.Truthy() {
-			button = elt
+	processInputValue(&processed, formData, &errors, elt, validate, verb == "get")
+	submitter := internalData.lastButtonClicked
+	if !submitter.Truthy() {
+		// A named submit button that owns the request is its own submitter.
+		if form := getRelatedForm(elt); form.Truthy() && jstr(elt.Get("type")) == "submit" {
+			submitter = elt
 		}
-		addValueToFormData(getRawAttribute(button, "name"), button.Get("value"), priorityFormData)
+	}
+	if submitter.Truthy() {
+		addValueToFormData(getRawAttribute(submitter, "name"), submitter.Get("value"), priorityFormData)
 	}
 	for _, node := range findAttributeTargets(elt, "hx-include") {
-		processInputValue(&processed, formData, &errors, asElement(node), validate)
+		processInputValue(&processed, formData, &errors, asElement(node), validate, false)
 		if !matches(node, "form") {
 			for _, descendant := range jsArrayToSlice(asParentNode(node).Call("querySelectorAll", inputSelector)) {
-				processInputValue(&processed, formData, &errors, descendant, validate)
+				processInputValue(&processed, formData, &errors, descendant, validate, false)
 			}
 		}
 	}
@@ -3921,6 +4213,9 @@ func getSwapSpecification(elt js.Value, swapInfoOverride string, hasOverride boo
 			case strings.Index(value, "ignoreTitle:") == 0:
 				spec.ignoreTitle = value[12:] == "true"
 				spec.hasIgnoreTitle = true
+			case strings.Index(value, "swapEmpty:") == 0:
+				spec.swapEmpty = value[10:] == "true"
+				spec.hasSwapEmpty = true
 			case strings.Index(value, "scroll:") == 0:
 				parts := strings.Split(value[7:], ":")
 				scrollVal := parts[len(parts)-1]
@@ -3973,28 +4268,28 @@ func encodeParamsForBody(xhr, elt, filteredParameters js.Value) js.Value {
 	return js.ValueOf(urlEncode(filteredParameters))
 }
 
-func updateScrollState(content []js.Value, spec *swapSpecT) {
-	if len(content) == 0 {
-		return
+// normalizeScrollTarget maps window/document to the element that actually
+// scrolls the document: neither has scrollTop or scrollIntoView.
+func normalizeScrollTarget(t js.Value) js.Value {
+	if t.Equal(global) || t.Equal(getDocument()) {
+		return getDocument().Get("scrollingElement")
 	}
-	first := content[0]
-	last := content[len(content)-1]
+	return t
+}
+
+func updateScrollState(target js.Value, spec *swapSpecT) {
 	if spec.scroll != "" {
-		var target js.Value = null
+		scrollTarget := target
 		if spec.scrollTarget != "" {
-			target = asElement(querySelectorExt(first, spec.scrollTarget))
+			scrollTarget = normalizeScrollTarget(querySelectorExt(target, spec.scrollTarget))
 		}
-		if spec.scroll == "top" && (first.Truthy() || target.Truthy()) {
-			if !target.Truthy() {
-				target = first
+		if scrollTarget.Truthy() {
+			switch spec.scroll {
+			case "top":
+				scrollTarget.Set("scrollTop", 0)
+			case "bottom":
+				scrollTarget.Set("scrollTop", scrollTarget.Get("scrollHeight"))
 			}
-			target.Set("scrollTop", 0)
-		}
-		if spec.scroll == "bottom" && (last.Truthy() || target.Truthy()) {
-			if !target.Truthy() {
-				target = last
-			}
-			target.Set("scrollTop", target.Get("scrollHeight"))
 		}
 		if n, err := strconv.Atoi(spec.scroll); err == nil {
 			getWindow().Call("setTimeout", js.FuncOf(func(js.Value, []js.Value) any {
@@ -4004,31 +4299,19 @@ func updateScrollState(content []js.Value, spec *swapSpecT) {
 		}
 	}
 	if spec.show != "" {
-		var target js.Value = null
+		showTarget := target
 		if spec.showTarget != "" {
-			targetStr := spec.showTarget
-			if targetStr == "window" {
-				targetStr = "body"
-			}
-			target = asElement(querySelectorExt(first, targetStr))
+			showTarget = normalizeScrollTarget(querySelectorExt(target, spec.showTarget))
 		}
-		if spec.show == "top" && (first.Truthy() || target.Truthy()) {
-			if !target.Truthy() {
-				target = first
-			}
+		if showTarget.Truthy() {
 			o := newObject()
-			o.Set("block", "start")
-			o.Set("behavior", cfgStr("scrollBehavior"))
-			target.Call("scrollIntoView", o)
-		}
-		if spec.show == "bottom" && (last.Truthy() || target.Truthy()) {
-			if !target.Truthy() {
-				target = last
+			if spec.show == "bottom" {
+				o.Set("block", "end")
+			} else {
+				o.Set("block", "start")
 			}
-			o := newObject()
-			o.Set("block", "end")
 			o.Set("behavior", cfgStr("scrollBehavior"))
-			target.Call("scrollIntoView", o)
+			showTarget.Call("scrollIntoView", o)
 		}
 	}
 }
@@ -4425,6 +4708,10 @@ func applyBoostConfig(bc string, elt js.Value, etc *ajaxEtc) {
 	}
 }
 
+func rejectedPromise(message string) js.Value {
+	return global.Get("Promise").Call("reject", global.Get("Error").New(message))
+}
+
 func ajaxHelper(verb, path string, context js.Value) js.Value {
 	verb = strings.ToLower(verb)
 	if !context.Truthy() {
@@ -4437,15 +4724,28 @@ func ajaxHelper(verb, path string, context js.Value) js.Value {
 		etc.returnPromise = true
 		tgt := resolveTarget(context, undefined)
 		if !tgt.Truthy() {
-			tgt = dummyElt
+			return rejectedPromise("Target not found")
 		}
 		etc.targetOverride = tgt
 		return issueAjaxRequest(verb, path, null, undefined, etc, false)
 	}
-	resolvedTarget := resolveTarget(context.Get("target"), undefined)
-	if (context.Get("target").Truthy() && !resolvedTarget.Truthy()) ||
-		(context.Get("source").Truthy() && !resolvedTarget.Truthy() && !resolveTarget(context.Get("source"), undefined).Truthy()) {
-		resolvedTarget = dummyElt
+	var resolvedTarget js.Value = null
+	if context.Get("target").Truthy() {
+		resolvedTarget = resolveTarget(context.Get("target"), undefined)
+		if !resolvedTarget.Truthy() {
+			return rejectedPromise("Target not found")
+		}
+	}
+	var sourceElt js.Value = null
+	if source := context.Get("source"); source.Truthy() {
+		if source.Type() == js.TypeString {
+			sourceElt = resolveTarget(source, undefined)
+			if !sourceElt.Truthy() {
+				return rejectedPromise("Source not found")
+			}
+		} else {
+			sourceElt = source
+		}
 	}
 	etc := newEtc()
 	etc.returnPromise = true
@@ -4479,7 +4779,7 @@ func ajaxHelper(verb, path string, context js.Value) js.Value {
 		etc.selectOOB = o.String()
 		etc.hasSelectOOB = true
 	}
-	return issueAjaxRequest(verb, path, resolveTarget(context.Get("source"), undefined), context.Get("event"), etc, false)
+	return issueAjaxRequest(verb, path, sourceElt, context.Get("event"), etc, false)
 }
 
 func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, confirmed bool) js.Value {
@@ -4605,7 +4905,18 @@ func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, conf
 			}
 			abortable = true
 		case syncStrategy == "replace":
+			// Invalidate the in-flight request before aborting it. XHR abort
+			// delivers its events synchronously, so without this the aborted
+			// request's completion would free the slot and start a queued
+			// request while this one is about to run. The generation bump makes
+			// that completion a no-op; the queue is dropped, as a replacement
+			// supersedes everything waiting behind the old request.
+			eltData.requestGen++
+			eltData.queuedRequests = nil
 			triggerEvent(syncElt, "htmx:abort", undefined)
+			eltData.xhr = null
+			eltData.hasXhr = false
+			eltData.abortable = false
 		case strings.Index(syncStrategy, "queue") == 0:
 			queueStrArray := strings.Split(syncStrategy, " ")
 			queueStrategy = "last"
@@ -4647,10 +4958,18 @@ func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, conf
 	}
 
 	xhr := global.Get("XMLHttpRequest").New()
+	eltData.requestGen++
+	gen := eltData.requestGen
 	eltData.xhr = xhr
 	eltData.hasXhr = true
 	eltData.abortable = abortable
 	endRequestLock := func() {
+		// Only the request that still owns the slot may free it and advance the
+		// queue: a replaced request settles after the replacement has taken
+		// over, and must not clear its state or start its queued work.
+		if eltData.requestGen != gen {
+			return
+		}
 		eltData.xhr = null
 		eltData.hasXhr = false
 		eltData.abortable = false
@@ -4795,7 +5114,7 @@ func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, conf
 	xhr.Call("open", strings.ToUpper(verb), finalPath, true)
 	xhr.Call("overrideMimeType", "text/html")
 	xhr.Set("withCredentials", requestConfig.Get("withCredentials"))
-	xhr.Set("timeout", requestConfig.Get("timeout"))
+	xhr.Set("timeout", timeoutMillis(requestConfig.Get("timeout")))
 
 	if !requestAttrValues.Truthy() || !requestAttrValues.Get("noHeaders").Truthy() {
 		keys := global.Get("Object").Call("keys", headers)
@@ -4820,7 +5139,23 @@ func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, conf
 
 	var indicators, disableElts []js.Value
 
+	// A request that was superseded before its response could be handled must
+	// not swap: the request that owns the element now decides the DOM.
+	superseded := func() bool { return eltData.requestGen != gen }
+	settleSuperseded := func() {
+		removeRequestIndicators(indicators, disableElts)
+		triggerEvent(elt, "htmx:finally:request", responseInfo)
+		reject()
+	}
+
 	xhr.Set("onload", js.FuncOf(func(js.Value, []js.Value) any {
+		if xhr.Get("readyState").Int() != 4 {
+			return nil
+		}
+		if superseded() {
+			settleSuperseded()
+			return nil
+		}
 		// The whole response-handling pass is Go, not a single JS call, so the JS
 		// try/catch bridge cannot wrap it: this guard's reach depends on the toolchain
 		// implementing recover.
@@ -4866,6 +5201,10 @@ func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, conf
 		return nil
 	}))
 	xhr.Set("onerror", js.FuncOf(func(js.Value, []js.Value) any {
+		if superseded() {
+			settleSuperseded()
+			return nil
+		}
 		removeRequestIndicators(indicators, disableElts)
 		e := newObject()
 		e.Set("error", "htmx network error")
@@ -4876,6 +5215,9 @@ func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, conf
 		return nil
 	}))
 	xhr.Set("onabort", js.FuncOf(func(js.Value, []js.Value) any {
+		// A pure abort (teardown, hx-sync abort/replace) is cancellation, not a
+		// failure: no htmx:error and no error log. A timeout reaches the
+		// dedicated handler below instead.
 		removeRequestIndicators(indicators, disableElts)
 		triggerEvent(elt, "htmx:finally:request", responseInfo)
 		reject()
@@ -4883,9 +5225,14 @@ func issueAjaxRequest(verb, path string, elt, event js.Value, etc *ajaxEtc, conf
 		return nil
 	}))
 	xhr.Set("ontimeout", js.FuncOf(func(js.Value, []js.Value) any {
+		if superseded() {
+			settleSuperseded()
+			return nil
+		}
 		removeRequestIndicators(indicators, disableElts)
 		e := newObject()
 		e.Set("error", "htmx request timed out")
+		e.Set("timeout", true)
 		triggerErrorEvent(elt, "htmx:error", e)
 		triggerEvent(elt, "htmx:finally:request", responseInfo)
 		reject()
@@ -4931,6 +5278,21 @@ func credOrCfg(etc *ajaxEtc, requestAttrValues js.Value) js.Value {
 	return cfg("withCredentials")
 }
 
+// timeoutMillis resolves a timeout value to milliseconds. hx-request may carry
+// the value as a number of milliseconds or as an interval string ("250ms",
+// "2s"), exactly like upstream's parseInterval call.
+func timeoutMillis(v js.Value) float64 {
+	switch v.Type() {
+	case js.TypeNumber:
+		return v.Float()
+	case js.TypeString:
+		if ms, ok := parseInterval(v.String()); ok {
+			return ms
+		}
+	}
+	return 0
+}
+
 func timeoutOrCfg(etc *ajaxEtc, requestAttrValues js.Value) js.Value {
 	if etc.hasTimeout {
 		return etc.timeout
@@ -4938,7 +5300,7 @@ func timeoutOrCfg(etc *ajaxEtc, requestAttrValues js.Value) js.Value {
 	if requestAttrValues.Truthy() && requestAttrValues.Get("timeout").Truthy() {
 		return requestAttrValues.Get("timeout")
 	}
-	return cfg("timeout")
+	return cfg("defaultTimeout")
 }
 
 func methodsThatUseUrlParams() []string {
@@ -5179,6 +5541,13 @@ func handleAjaxResponse(elt js.Value, responseInfo js.Value, etc *ajaxEtc) {
 			}
 			break
 		}
+	}
+
+	// Headers and status overrides may have retargeted the response. If the
+	// target is gone by now, skip the swap and every side effect after it; the
+	// request still runs its finally path.
+	if t := responseInfo.Get("target"); t.Truthy() && t.Get("isConnected").Type() == js.TypeBoolean && !t.Get("isConnected").Bool() {
+		return
 	}
 
 	serverResponse := jstr(xhr.Get("response"))
@@ -5595,7 +5964,7 @@ func buildConfig() js.Value {
 	c.Set("inlineStyleNonce", "")
 	c.Set("attributesToSettle", strArray("class", "style", "width", "height"))
 	c.Set("withCredentials", false)
-	c.Set("timeout", 0)
+	c.Set("defaultTimeout", 60000)
 	c.Set("wsReconnectDelay", "full-jitter")
 	c.Set("wsBinaryType", "blob")
 	c.Set("disableSelector", "[hx-disable], [data-hx-disable]")
@@ -5616,6 +5985,7 @@ func buildConfig() js.Value {
 	rh.Call("push", respHandling("[45]..", false, true))
 	c.Set("responseHandling", rh)
 	c.Set("allowNestedOobSwaps", true)
+	c.Set("allowEmptySwapAfterOOB", false)
 	c.Set("historyRestoreAsHxRequest", true)
 	c.Set("reportValidityOfForms", false)
 	c.Set("morphIgnore", strArray("data-htmx-powered"))
@@ -5958,6 +6328,13 @@ func Start() {
 		global.Set("onpopstate", js.FuncOf(func(_ js.Value, a []js.Value) any {
 			event := a[0]
 			if event.Get("state").Truthy() && event.Get("state").Get("htmx").Truthy() {
+				// Some browsers keep the current history state across a
+				// fragment navigation. A hash-only move never changes which
+				// page is shown, so it must not trigger a history restore.
+				currentURL := location().Get("pathname").String() + location().Get("search").String()
+				if currentURL == currentPathForHistory {
+					return nil
+				}
 				restoreHistory("")
 			} else if originalPopstate.Truthy() && originalPopstate.Type() == js.TypeFunction {
 				originalPopstate.Invoke(event)

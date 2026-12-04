@@ -3,7 +3,7 @@ import { test, expect, Page } from "@playwright/test";
 // ─────────────────────────────────────────────────────────────────────────────
 // htmx-go WASM port — behavioural assertion spec.
 //
-// This spec asserts the compiled Go/WASM port of htmx v4.0.0 against the live DOM
+// This spec asserts the compiled Go/WASM port of htmx v4.0.2 against the live DOM
 // fixtures in index.html + the fragment endpoints in server/main.go. It is a
 // VALIDATION spec: it does NOT patch htmx.go. Where the port diverges from
 // upstream htmx, the divergence is captured as a real, failing assertion —
@@ -49,10 +49,10 @@ test.describe("install + identity", () => {
     expect(type).toBe("object");
   });
 
-  test("htmx.version === 4.0.0", async ({ page }) => {
+  test("htmx.version === 4.0.2", async ({ page }) => {
     await gotoReady(page);
     const version = await page.evaluate(() => (window as any).htmx?.version);
-    expect(version).toBe("4.0.0");
+    expect(version).toBe("4.0.2");
   });
 });
 

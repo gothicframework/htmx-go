@@ -139,7 +139,179 @@
     <div data-testid="trig-every" hx-get="/tick" hx-trigger="every 1s" hx-target="this" hx-swap="innerHTML">tick original</div>
   </section>
 
-  <!-- ───────────────────────── hx-push-url ───────────────────────── -->
+  <!-- ───────────────────────── hx-partial (v4) ───────────────────────── -->
+  <section>
+    <h2>hx-partial</h2>
+    <button data-testid="partial-mixed-btn" hx-get="/partial-mixed" hx-target="#partial-main-target" hx-swap="innerHTML">GET /partial-mixed</button>
+    <button data-testid="partial-only-btn" hx-get="/partial-only" hx-target="#partial-main-target" hx-swap="innerHTML">GET /partial-only</button>
+    <button data-testid="partial-title-btn" hx-get="/partial-title" hx-target="#partial-main-target" hx-swap="innerHTML">GET /partial-title (ignoreTitle)</button>
+    <button data-testid="partial-title-control-btn" hx-get="/partial-title-control" hx-target="#partial-main-target" hx-swap="innerHTML">GET /partial-title-control</button>
+    <div id="partial-main-target" data-testid="partial-main-target">partial main original</div>
+    <div id="partial-a" data-testid="partial-a">a-original</div>
+    <div id="partial-b" data-testid="partial-b">b-original</div>
+    <div id="partial-only-a" data-testid="partial-only-a">only-a-original</div>
+    <div id="partial-title-a" data-testid="partial-title-a">title-a-original</div>
+    <button data-testid="oob-only-btn" hx-get="/oob-only" hx-target="#partial-main-target" hx-swap="innerHTML">GET /oob-only</button>
+    <div id="oob-only-target" data-testid="oob-only-target">oob-only original</div>
+  </section>
+
+  <!-- ───────────────────────── document title ───────────────────────── -->
+  <section>
+    <h2>document title</h2>
+    <button data-testid="title-normal-btn" hx-get="/title-normal" hx-target="#title-out" hx-swap="innerHTML">normal title</button>
+    <button data-testid="title-head-btn" hx-get="/title-head" hx-target="#title-out" hx-swap="innerHTML">head title</button>
+    <button data-testid="title-svg-btn" hx-get="/title-svg" hx-target="#title-out" hx-swap="innerHTML">svg title</button>
+    <button data-testid="title-none-btn" hx-get="/title-none" hx-target="#title-out" hx-swap="none">swap none title</button>
+    <div id="title-out" data-testid="title-out">title out original</div>
+  </section>
+
+  <!-- ───────────────────────── pending delay / throttle state ───────────────────────── -->
+  <section>
+    <h2>trigger pending-state cancellation</h2>
+    <input data-testid="delay-cancel" type="text" value="start"
+           hx-get="/trigger-count?id=delay-cancel" hx-trigger="keyup delay:400ms, click"
+           hx-target="#delay-cancel-out" hx-swap="innerHTML">
+    <div id="delay-cancel-out" data-testid="delay-cancel-out">delay-cancel original</div>
+
+    <button data-testid="throttle-queue" hx-get="/trigger-count?id=throttle-queue"
+            hx-trigger="click throttle:300ms" hx-target="#throttle-queue-out" hx-swap="innerHTML">throttle queue</button>
+    <div id="throttle-queue-out" data-testid="throttle-queue-out">throttle-queue original</div>
+  </section>
+
+  <!-- ───────────────────────── changed (shared per-element map) ───────────────────────── -->
+  <section>
+    <h2>changed</h2>
+    <input data-testid="changed-a" type="text" value="same"
+           hx-get="/trigger-count?id=changed-a" hx-trigger="keyup changed delay:50ms" hx-target="#changed-a-out" hx-swap="innerHTML">
+    <div id="changed-a-out" data-testid="changed-a-out">changed-a original</div>
+    <input data-testid="changed-b" type="text" value="same"
+           hx-get="/trigger-count?id=changed-b" hx-trigger="keyup changed delay:50ms" hx-target="#changed-b-out" hx-swap="innerHTML">
+    <div id="changed-b-out" data-testid="changed-b-out">changed-b original</div>
+    <input data-testid="changed-check" type="checkbox"
+           hx-get="/trigger-count?id=changed-check" hx-trigger="change changed" hx-target="#changed-check-out" hx-swap="innerHTML">
+    <div id="changed-check-out" data-testid="changed-check-out">changed-check original</div>
+    <input data-testid="changed-multi" type="text" value="same"
+           hx-get="/trigger-count?id=changed-multi" hx-trigger="keyup changed delay:30ms, keyup changed delay:30ms"
+           hx-target="#changed-multi-out" hx-swap="innerHTML">
+    <div id="changed-multi-out" data-testid="changed-multi-out">changed-multi original</div>
+  </section>
+
+  <!-- ───────────────────────── every filter ───────────────────────── -->
+  <section>
+    <h2>every filter</h2>
+    <div id="every-filter-true" data-testid="every-filter-true" hx-get="/trigger-count?id=every-filter-true"
+         hx-trigger="every 200ms [event.detail.target.id == 'every-filter-true']" hx-target="this" hx-swap="innerHTML">every-true original</div>
+    <div id="every-filter-false" data-testid="every-filter-false" hx-get="/trigger-count?id=every-filter-false"
+         hx-trigger="every 200ms [event.detail.target.id == 'nope']" hx-target="this" hx-swap="innerHTML">every-false original</div>
+  </section>
+
+  <!-- ───────────────────────── boosted hx-trigger ───────────────────────── -->
+  <section>
+    <h2>boosted hx-trigger</h2>
+    <a data-testid="boost-once" href="/boost-target" hx-boost="true" hx-trigger="click once"
+       hx-target="#boost-out" hx-swap="innerHTML">boosted click once</a>
+    <form data-testid="boost-form" action="/boost-target" method="post" hx-boost="true" hx-trigger="submit once"
+          hx-target="#boost-out" hx-swap="innerHTML">
+      <input type="text" name="boostfield" value="one">
+      <button type="submit" data-testid="boost-submit">boosted submit once</button>
+    </form>
+    <form data-testid="boost-default-form" action="/boost-target" method="post" hx-boost="true"
+          hx-target="#boost-out" hx-swap="innerHTML">
+      <button type="submit" data-testid="boost-default-submit">boosted default submit</button>
+    </form>
+    <div id="boost-out" data-testid="boost-out">boost original</div>
+  </section>
+
+  <!-- ───────────────────────── hx-sync replace / queue + abort ───────────────────────── -->
+  <section>
+    <h2>hx-sync</h2>
+    <div id="sync-scope" data-testid="sync-scope">
+      <button data-testid="sync-slow" hx-get="/race?which=slow" hx-sync="#sync-scope:replace" hx-target="#sync-out" hx-swap="innerHTML">slow</button>
+      <button data-testid="sync-fast" hx-get="/race?which=fast" hx-sync="#sync-scope:replace" hx-target="#sync-out" hx-swap="innerHTML">fast</button>
+    </div>
+    <div id="sync-out" data-testid="sync-out">sync original</div>
+
+    <button data-testid="queue-btn" hx-get="/seq?key=queue" hx-sync="#queue-scope:queue all"
+            hx-target="#queue-out" hx-swap="innerHTML">queue all x3</button>
+    <div id="queue-scope" data-testid="queue-scope"></div>
+    <div id="queue-out" data-testid="queue-out">queue original</div>
+  </section>
+
+  <!-- ───────────────────────── request timeout ───────────────────────── -->
+  <section>
+    <h2>request timeout</h2>
+    <button data-testid="timeout-default-btn" hx-get="/trigger-count?id=timeout-default"
+            hx-target="#timeout-default-out" hx-swap="innerHTML">default timeout</button>
+    <div id="timeout-default-out" data-testid="timeout-default-out">timeout default original</div>
+
+    <button data-testid="timeout-short-btn" hx-get="/slow?ms=800" hx-request='{"timeout":"120ms"}'
+            hx-target="#timeout-short-out" hx-swap="innerHTML">short timeout</button>
+    <div id="timeout-short-out" data-testid="timeout-short-out">timeout short original</div>
+  </section>
+
+  <!-- ───────────────────────── target removed before the response ───────────────────────── -->
+  <section>
+    <h2>target removed before the response</h2>
+    <button data-testid="target-removed-btn" hx-get="/slow?ms=400" hx-target="#target-removed" hx-swap="innerHTML">slow into removable target</button>
+    <div id="target-removed" data-testid="target-removed"><span>removable</span></div>
+  </section>
+
+  <!-- ───────────────────────── OOB relative target ───────────────────────── -->
+  <section>
+    <h2>hx-swap-oob relative target</h2>
+    <div class="oob-host">
+      <button data-testid="oob-relative-btn" hx-get="/oob-relative" hx-target="#oob-relative-main" hx-swap="innerHTML">relative oob</button>
+      <div class="oob-sibling" data-testid="oob-sibling">oob-sibling original</div>
+    </div>
+    <div id="oob-relative-main" data-testid="oob-relative-main">oob-main original</div>
+  </section>
+
+  <!-- ───────────────────────── swap attribute handoff / outer settle ───────────────────────── -->
+  <section>
+    <h2>swap attribute handoff</h2>
+    <button data-testid="css-btn" hx-get="/css-fragment" hx-target="#css-target-host" hx-swap="innerHTML settle:1000ms">css handoff</button>
+    <div id="css-target-host" data-testid="css-target-host"><div id="css-target" class="old-cls" data-old="yes" data-testid="css-target">css old</div></div>
+
+    <button data-testid="outer-text-btn" hx-get="/text-fragment" hx-target="#outer-text-target" hx-swap="outerHTML">outer text</button>
+    <div id="outer-text-parent" data-testid="outer-text-parent"><span id="outer-text-target" data-testid="outer-text-target">outer original</span></div>
+  </section>
+
+  <!-- ───────────────────────── scroll targets ───────────────────────── -->
+  <section>
+    <h2>scroll targets</h2>
+    <button data-testid="scroll-window-btn" hx-get="/tall-fragment" hx-target="#scroll-window-out" hx-swap="innerHTML scroll:window:bottom">scroll window bottom</button>
+    <div id="scroll-window-out" data-testid="scroll-window-out">scroll original</div>
+    <div class="scroll-host" data-testid="scroll-host" style="height:80px;overflow:auto;border:1px solid #8888">
+      <button data-testid="scroll-host-btn" hx-get="/tall-fragment" hx-target="#scroll-host-out" hx-swap="innerHTML scroll:next:bottom">scroll next bottom</button>
+      <div id="scroll-host-out" data-testid="scroll-host-out">host original</div>
+      <div class="scroll-next" data-testid="scroll-next" style="height:80px;overflow:auto;border:1px solid #8888"><div style="height:2000px">scroll spacer</div></div>
+    </div>
+  </section>
+
+  <!-- ───────────────────────── intersect from ───────────────────────── -->
+  <section>
+    <h2>intersect from</h2>
+    <div data-testid="intersect-from" hx-get="/trigger-count?id=intersect-from"
+         hx-trigger="intersect from:.intersect-source once" hx-target="#intersect-from-out" hx-swap="innerHTML">intersect-from trigger</div>
+    <div id="intersect-from-out" data-testid="intersect-from-out">intersect-from original</div>
+  </section>
+
+  <!-- ───────────────────────── attribute inheritance ───────────────────────── -->
+  <section>
+    <h2>attribute inheritance</h2>
+    <div data-testid="inherit-ancestor" hx-action="/trigger-count?id=inherit-ancestor" hx-method="post"
+         hx-trigger="gothic:inherit-probe" hx-target="#inherit-out" hx-swap="innerHTML">
+      <button data-testid="inherit-child" hx-trigger="gothic:inherit-child-probe">child</button>
+    </div>
+    <div id="inherit-out" data-testid="inherit-out">inherit original</div>
+  </section>
+
+  <!-- ───────────────────────── ajax API ───────────────────────── -->
+  <section>
+    <h2>htmx.ajax API</h2>
+    <div id="ajax-api-out" data-testid="ajax-api-out">ajax original</div>
+  </section>
+
   <section>
     <h2>hx-push-url</h2>
     <a id="push-link" data-testid="push-link" class="btn"
@@ -147,6 +319,33 @@
       GET /fragment (push /pushed)
     </a>
     <div id="push-out" data-testid="push-out">push original</div>
+    <a data-testid="hash-link" href="#hash-target">fragment navigation</a>
+    <div id="hash-target" data-testid="hash-target">hash target</div>
+  </section>
+
+  <!-- ───────────────────────── form submission values ───────────────────────── -->
+  <section>
+    <h2>form submitter + container collection</h2>
+    <form data-testid="submitter-form">
+      <input type="text" name="field" value="v">
+      <button type="submit" name="action" value="save" data-testid="submitter-btn"
+              hx-post="/echo" hx-target="#submitter-out" hx-swap="innerHTML">save</button>
+    </form>
+    <pre id="submitter-out" data-testid="submitter-out">submitter original</pre>
+
+    <div data-testid="post-container" hx-post="/echo" hx-target="#post-container-out" hx-swap="innerHTML">
+      <input type="text" name="cfield" value="cval" data-testid="post-container-input">
+    </div>
+    <pre id="post-container-out" data-testid="post-container-out">post container original</pre>
+
+    <div data-testid="get-container" hx-get="/echo" hx-target="#get-container-out" hx-swap="innerHTML">
+      <input type="text" name="gfield" value="gval" data-testid="get-container-input">
+    </div>
+    <pre id="get-container-out" data-testid="get-container-out">get container original</pre>
+
+    <input type="submit" name="lone" value="lonely" data-testid="lone-submit"
+           hx-post="/echo" hx-target="#lone-submit-out">
+    <pre id="lone-submit-out" data-testid="lone-submit-out">lone submit original</pre>
   </section>
 
   <!-- ───────────────────────── swapped <script> executes ───────────────────────── -->
@@ -178,6 +377,7 @@
 
   <!-- ───────────────────────── revealed (needs scroll) ───────────────────────── -->
   <div id="reveal-spacer" aria-hidden="true"></div>
+  <div class="intersect-source" data-testid="intersect-source">intersect observer source</div>
   <section>
     <h2>hx-trigger="revealed"</h2>
     <div data-testid="trig-revealed" hx-get="/fragment" hx-trigger="revealed" hx-target="this" hx-swap="innerHTML">revealed original</div>
