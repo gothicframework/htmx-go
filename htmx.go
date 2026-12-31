@@ -2414,7 +2414,13 @@ func swap(target js.Value, content string, spec *swapSpecT, opts *swapOptions) {
 		}
 
 		if spec.settleDelay > 0 {
-			getWindow().Call("setTimeout", js.FuncOf(func(js.Value, []js.Value) any { doSettle(); return nil }), spec.settleDelay)
+			var settleFn js.Func
+			settleFn = js.FuncOf(func(js.Value, []js.Value) any {
+				settleFn.Release()
+				doSettle()
+				return nil
+			})
+			getWindow().Call("setTimeout", settleFn, spec.settleDelay)
 		} else {
 			doSettle()
 		}
@@ -2430,7 +2436,13 @@ func swap(target js.Value, content string, spec *swapSpecT, opts *swapOptions) {
 	// this is the one guard whose reach depends on the toolchain implementing recover.
 	threw := safe(func() {
 		if spec.swapDelay > 0 {
-			getWindow().Call("setTimeout", js.FuncOf(func(js.Value, []js.Value) any { doSwap(); return nil }), spec.swapDelay)
+			var swapFn js.Func
+			swapFn = js.FuncOf(func(js.Value, []js.Value) any {
+				swapFn.Release()
+				doSwap()
+				return nil
+			})
+			getWindow().Call("setTimeout", swapFn, spec.swapDelay)
 		} else {
 			doSwap()
 		}
